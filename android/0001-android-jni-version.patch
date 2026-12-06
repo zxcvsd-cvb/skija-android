@@ -1,0 +1,26 @@
+--- /tmp/Library.cc.orig	2026-12-06 23:26:51.020173166 +0000
++++ platform/cc/impl/Library.cc	2026-12-06 23:26:51.188173166 +0000
+@@ -5,12 +5,21 @@
+ #include "../paragraph/interop.hh"
+ #include "../svg/interop.hh"
+ 
++// Android 的 ART 只接受 JNI_VERSION_1_2 .. JNI_VERSION_1_6；
++// 返回 JNI_VERSION_1_8 会让 System.load 直接失败
++// （UnsatisfiedLinkError: JNI_OnLoad returned bad version）。
++#if defined(__ANDROID__)
++#define SKIJA_JNI_VERSION JNI_VERSION_1_6
++#else
++#define SKIJA_JNI_VERSION JNI_VERSION_1_8
++#endif
++
+ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+     JNIEnv* env;
+-    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK)
++    if (vm->GetEnv(reinterpret_cast<void**>(&env), SKIJA_JNI_VERSION) != JNI_OK)
+         return JNI_ERR;
+ 
+-    return JNI_VERSION_1_8;
++    return SKIJA_JNI_VERSION;
+ }
+ 
+ extern "C" JNIEXPORT void JNICALL Java_org_jetbrains_skija_impl_Library__1nAfterLoad
