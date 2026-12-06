@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------------------
+# Skia GN 参数 - Android arm64-v8a
+#
+# 由 scripts/02_build_skia.sh 展开（替换 @NDK@）：
+#   gn gen out/android-arm64 --args="..."
+#   ninja -C out/android-arm64 skia skottie skshaper skparagraph svg sksg
+#
+# 关键点：skija 的 platform/cc 绑定了 Skottie / Svg / Sksg / SkParagraph / Shaper，
+#         这几块的静态库必须全在，否则链接期 Undefined symbols。
+# ---------------------------------------------------------------------------
+
+is_debug = false
+is_official_build = true
+is_component_build = false
+
+target_os = "android"
+target_cpu = "arm64"
+
+# NDK 绝对路径
+ndk = "@NDK@"
+
+# --- 光栅 / GPU ---
+# skija 走 GrDirectContexts::MakeGL()，GL 必须开。
+skia_use_gl = true
+skia_use_vulkan = false
+skia_enable_gpu = true
+
+# --- 字体 / 文本 ---
+skia_use_freetype = true
+skia_use_harfbuzz = true
+skia_use_icu = true
+# 静态链接 ICU，这样不需要 icudtl.dat（那是 Windows 版才要的）
+icu_use_data_file = false
+
+# --- 图片编解码 ---
+skia_use_libpng_decode = true
+skia_use_libpng_encode = true
+skia_use_libjpeg_turbo_decode = true
+skia_use_libjpeg_turbo_encode = true
+skia_use_libwebp_decode = true
+skia_use_libwebp_encode = true
+skia_use_zlib = true
+
+# --- 模块（skija JNI 绑定所需，缺一不可）---
+skia_enable_skottie = true
+skia_enable_svg = true
+skia_enable_skshaper = true
+skia_enable_pdf = false
+skia_enable_tools = false
+
+# --- 体积 ---
+skia_enable_optimize_size = true
+
+extra_cflags = [ "-Os" ]
+extra_cflags_cc = [ "-fno-exceptions", "-fno-rtti" ]

@@ -1,0 +1,563 @@
+name: Build Skija for Android
+
+# 单文件版：所有东西都在这里，只需要上传这一个文件。
+#
+# 用法（纯网页，不用 token）：
+#   1. 仓库页 → Add file → Create new file
+#   2. 文件名填：.github/workflows/build.yml
+#   3. 把本文件全部内容粘进去
+#   4. 点 Commit changes
+#   5. 去 Actions 页面点 "Build Skija for Android" → Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      mod_url:
+        description: '可选：LeaderNextGen jar 的公网直链（填了就直接产出打好补丁的 jar）'
+        required: false
+        default: ''
+      ndk_version:
+        description: 'NDK 版本（r26d / r23c）'
+        required: false
+        default: 'r26d'
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      # -------------------------------------------------------------------
+      - name: 腾磁盘空间（runner 默认只有 ~14GB，Skia 需要 ~25GB）
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            git python3 curl unzip cmake ninja-build file binutils
+          echo "--- 版本 ---"
+          java -version 2>&1 | head -1
+          javac -version 2>&1 | head -1
+          cmake --version | head -1
+          ninja --version
+
+      # -------------------------------------------------------------------
+      - name: 下载 NDK
+        env:
+          NDK_VER: ${{ github.event.inputs.ndk_version || 'r26d' }}
+        run: |
+          set -e
+          URL="https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip"
+          echo "NDK: $NDK_VER"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/ndk.zip "$URL"
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          NDKDIR="$HOME/android-ndk-${NDK_VER}"
+          test -d "$NDKDIR" || { echo "找不到 $NDKDIR"; ls "$HOME"; exit 1; }
+          echo "NDK=$NDKDIR" >> "$GITHUB_ENV"
+          "$NDKDIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version | head -1
+
+      # -------------------------------------------------------------------
+      - name: 拉 depot_tools（gn / ninja）
+        run: |
+          set -e
+          git clone --depth 1 \
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+            "$HOME/depot_tools" \
+          || git clone --depth 1 https://github.com/chromium/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+
+      # -------------------------------------------------------------------
+      - name: 拉 Skija 0.93.0
+        run: |
+          set -e
+          git clone --depth 1 --branch 0.93.0 \
+            https://github.com/JetBrains/skija.git "$HOME/skija"
+          echo "Skija JNI 源文件数:"
+          find "$HOME/skija/platform/cc" -name '*.cc' | wc -l
+
+      # -------------------------------------------------------------------
+      - name: 拉 Skia（含第三方依赖）
+        run: |
+          set -e
+          export DEPOT_TOOLS_UPDATE=0
+          SKIA="$HOME/skia"
+
+          # 主源 googlesource；失败回退 GitHub 镜像的 chrome/m93 分支
+          if ! git clone --depth 1 --branch chrome/m93 \
+                 https://skia.googlesource.com/skia.git "$SKIA" 2>/dev/null; then
+            echo "googlesource 不可用，改用 GitHub 镜像"
+            rm -rf "$SKIA"
+            git clone --depth 1 --branch chrome/m93 \
+              https://github.com/google/skia.git "$SKIA"
+          fi
+
+          cd "$SKIA"
+          git log --oneline -1
+          echo "同步 third_party（约 1.5GB，较慢）"
+          python3 tools/git-sync-deps
+          du -sh .
+
+      # -------------------------------------------------------------------
+      - name: 编译 Skia（arm64-v8a）
+        env:
+          JOBS: 4
+        run: |
+          set -e
+          export PATH="$HOME/depot_tools:$PATH"
+          export DEPOT_TOOLS_UPDATE=0
+          SKIA="$HOME/skia"
+          cd "$SKIA"
+
+          cat > /tmp/skia_args.gn <<'GN'
+          is_debug = false
+          is_official_build = true
+          is_component_build = false
+          target_os = "android"
+          target_cpu = "arm64"
+          skia_use_gl = true
+          skia_use_vulkan = false
+          skia_enable_gpu = true
+          skia_use_freetype = true
+          skia_use_harfbuzz = true
+          skia_use_icu = true
+          icu_use_data_file = false
+          skia_use_libpng_decode = true
+          skia_use_libpng_encode = true
+          skia_use_libjpeg_turbo_decode = true
+          skia_use_libjpeg_turbo_encode = true
+          skia_use_libwebp_decode = true
+          skia_use_libwebp_encode = true
+          skia_use_zlib = true
+          skia_enable_skottie = true
+          skia_enable_svg = true
+          skia_enable_skshaper = true
+          skia_enable_pdf = false
+          skia_enable_tools = false
+          skia_enable_optimize_size = true
+          extra_cflags = [ "-Os" ]
+          extra_cflags_cc = [ "-fno-exceptions", "-fno-rtti" ]
+          GN
+
+          ARGS="$(grep -v '^\s*#' /tmp/skia_args.gn | grep -v '^\s*$' | tr '\n' ' ') ndk=\"$NDK\""
+          echo "gn args: $ARGS"
+
+          rm -rf out/android-arm64
+          bin/gn gen out/android-arm64 --args="$ARGS"
+          bin/ninja -C out/android-arm64 -j "$JOBS" \
+            skia skottie skshaper skparagraph svg sksg
+
+          echo "=== 产物 ==="
+          ls -la out/android-arm64/*.a
+          test -f out/android-arm64/libskia.a
+
+      # -------------------------------------------------------------------
+      - name: 编译 libskija.so
+        env:
+          JOBS: 4
+        run: |
+          set -euo pipefail
+          SKIJA="$HOME/skija"
+          SKIA="$HOME/skia"
+          SKIA_OUT="$SKIA/out/android-arm64"
+
+          JNI_DIR="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include"
+          test -f "$JNI_DIR/jni.h" || { echo "找不到 jni.h: $JNI_DIR"; exit 1; }
+          echo "jni.h = $JNI_DIR/jni.h"
+
+          # ---- LibraryFinder.java ----
+          mkdir -p "$HOME/work/src/org/jetbrains/skija/linux"
+          cat > "$HOME/work/src/org/jetbrains/skija/linux/LibraryFinder.java" <<'JAVA'
+          package org.jetbrains.skija.linux;
+
+          import java.io.File;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * Android 版 Skija 的 LibraryFinder。
+           *
+           * org.jetbrains.skija.impl.Library 的静态初始化会先
+           *   Class.forName("org.jetbrains.skija.linux.LibraryFinder")
+           * 再设 _resourcePath = "/org/jetbrains/skija/linux/"。
+           *
+           * Android 的 os.name 是 "Linux"，所以 Platform.CURRENT = LINUX，
+           * 只要有这个类 + skija.version + libskija.so 就能走通。
+           *
+           * 本类还负责在 Library 取 _resourcePath 之前，
+           * 把 java.io.tmpdir 改到一个真正可写的地方
+           * （Library.load() 要把 .so 解压到那里）。
+           */
+          public final class LibraryFinder {
+
+              private LibraryFinder() {
+              }
+
+              static {
+                  ensureWritableTmpDir();
+              }
+
+              private static void ensureWritableTmpDir() {
+                  if (isReallyWritable(System.getProperty("java.io.tmpdir"))) {
+                      return;
+                  }
+
+                  List<String> candidates = new ArrayList<String>();
+
+                  String pkg = guessPackage();
+                  if (pkg != null && pkg.length() > 0) {
+                      candidates.add("/data/data/" + pkg + "/cache");
+                      candidates.add("/data/user/0/" + pkg + "/cache");
+                  }
+                  candidates.add("/data/local/tmp");
+
+                  String env = System.getenv("TMPDIR");
+                  if (env != null && env.length() > 0) {
+                      candidates.add(env);
+                  }
+                  candidates.add(System.getProperty("user.home"));
+                  candidates.add(System.getProperty("java.io.tmpdir"));
+                  candidates.add("/tmp");
+                  candidates.add(".");
+
+                  for (int i = 0; i < candidates.size(); i++) {
+                      String c = candidates.get(i);
+                      if (!isReallyWritable(c)) {
+                          continue;
+                      }
+                      System.setProperty("java.io.tmpdir", c);
+                      System.out.println("[skija-android] java.io.tmpdir -> " + c);
+                      return;
+                  }
+
+                  System.err.println("[skija-android] WARNING: 找不到可写的 java.io.tmpdir，"
+                          + "请用 -Djava.io.tmpdir=<可写目录> 启动。");
+              }
+
+              private static String guessPackage() {
+                  try {
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Object app = at.getMethod("currentApplication").invoke(null);
+                      if (app == null) {
+                          return null;
+                      }
+                      Object name = app.getClass().getMethod("getPackageName").invoke(app);
+                      return name instanceof String ? (String) name : null;
+                  } catch (Throwable ignored) {
+                      return null;
+                  }
+              }
+
+              private static boolean isReallyWritable(String dir) {
+                  if (dir == null || dir.length() == 0) {
+                      return false;
+                  }
+                  File d = new File(dir);
+                  try {
+                      if (!d.isDirectory()) {
+                          if (!d.mkdirs() && !d.isDirectory()) {
+                              return false;
+                          }
+                      }
+                      File probe = File.createTempFile("skija", ".probe", d);
+                      boolean ok = probe.isFile();
+                      probe.delete();
+                      return ok;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+          }
+          JAVA
+
+          # ---- CMakeLists.txt ----
+          mkdir -p "$HOME/work/cmake"
+          cat > "$HOME/work/cmake/CMakeLists.txt" <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(skija_android CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          file(GLOB_RECURSE SKIJA_SOURCES CONFIGURE_DEPENDS "${SKIJA_DIR}/platform/cc/*.cc")
+          list(LENGTH SKIJA_SOURCES _n)
+          if(_n EQUAL 0)
+              message(FATAL_ERROR "没有找到 .cc")
+          endif()
+          message(STATUS "Skija 源文件: ${_n}")
+
+          add_library(skija SHARED ${SKIJA_SOURCES})
+
+          target_compile_definitions(skija PRIVATE
+                  FT2_BUILD_LIBRARY
+                  FT_CONFIG_MODULES_H=<include/freetype-android/ftmodule.h>
+                  FT_CONFIG_OPTIONS_H=<include/freetype-android/ftoption.h>
+                  PNG_INTEL_SSE
+                  PNG_SET_OPTION_SUPPORTED
+                  SK_GL
+                  SK_SHAPER_HARFBUZZ_AVAILABLE
+                  SK_UNICODE_AVAILABLE
+                  SK_USING_THIRD_PARTY_ICU
+                  U_DISABLE_RENAMING
+                  U_USING_ICU_NAMESPACE=0
+                  U_COMMON_IMPLEMENTATION
+                  U_STATIC_IMPLEMENTATION
+                  U_ENABLE_DYLOAD=0
+                  U_I18N_IMPLEMENTATION
+                  U_NOEXCEPT=
+                  _XOPEN_SOURCE=0
+                  SK_INTERNAL
+                  SK_GAMMA_SRGB
+                  SK_GAMMA_APPLY_TO_A8
+                  SK_SCALAR_TO_FLOAT_EXCLUDED
+                  SK_ALLOW_STATIC_GLOBAL_INITIALIZERS=1
+                  SK_SUPPORT_OPENCL=0
+                  SK_FORCE_DISTANCE_FIELD_TEXT=0
+                  SK_SUPPORT_GPU=1
+                  SK_BUILD_FOR_ANDROID=1)
+
+          if(CMAKE_BUILD_TYPE STREQUAL "Release")
+              target_compile_definitions(skija PRIVATE NDEBUG)
+          endif()
+
+          target_compile_options(skija PRIVATE
+                  -fPIC -fvisibility=hidden -fvisibility-inlines-hidden
+                  -ffunction-sections -fdata-sections -Os
+                  -Wno-unused-parameter -Wno-deprecated-declarations
+                  -Wno-unused-variable -Wno-macro-redefined)
+
+          target_include_directories(skija PRIVATE
+                  ${SKIJA_JNI_DIRS}
+                  "${SKIJA_DIR}/platform/cc"
+                  "${SKIA_DIR}"
+                  "${SKIA_DIR}/include"
+                  "${SKIA_DIR}/include/config"
+                  "${SKIA_DIR}/include/core"
+                  "${SKIA_DIR}/include/codec"
+                  "${SKIA_DIR}/include/effects"
+                  "${SKIA_DIR}/include/gpu"
+                  "${SKIA_DIR}/include/pathops"
+                  "${SKIA_DIR}/include/utils"
+                  "${SKIA_DIR}/include/svg"
+                  "${SKIA_DIR}/src/gpu"
+                  "${SKIA_DIR}/modules/skshaper/include"
+                  "${SKIA_DIR}/modules/skparagraph/include"
+                  "${SKIA_DIR}/modules/svg/include"
+                  "${SKIA_DIR}/modules/skottie/include"
+                  "${SKIA_DIR}/modules/sksg/include"
+                  "${SKIA_DIR}/third_party/skcms"
+                  "${SKIA_DIR}/third_party/externals/freetype/include"
+                  "${SKIA_DIR}/third_party/externals/harfbuzz/src")
+
+          file(GLOB SKIA_STATIC_LIBS "${SKIA_OUT}/*.a")
+          list(LENGTH SKIA_STATIC_LIBS _libs)
+          message(STATUS "Skia 静态库: ${_libs}")
+          if(_libs EQUAL 0)
+              message(FATAL_ERROR "${SKIA_OUT} 下没有 .a")
+          endif()
+
+          target_link_libraries(skija PRIVATE
+                  -Wl,--start-group ${SKIA_STATIC_LIBS} -Wl,--end-group
+                  EGL GLESv2 android log z dl m)
+
+          target_link_options(skija PRIVATE
+                  -Wl,-z,max-page-size=16384
+                  -Wl,--gc-sections
+                  -Wl,--exclude-libs,ALL
+                  -Wl,-soname,libskija.so)
+
+          set_target_properties(skija PROPERTIES
+                  OUTPUT_NAME "skija"
+                  PREFIX "lib"
+                  SUFFIX ".so"
+                  LIBRARY_OUTPUT_DIRECTORY "${OUT_DIR}")
+          CMAKE
+
+          mkdir -p "$HOME/work/out"
+          cmake -S "$HOME/work/cmake" -B "$HOME/work/build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSKIJA_DIR="$SKIJA" \
+            -DSKIA_DIR="$SKIA" \
+            -DSKIA_OUT="$SKIA_OUT" \
+            -DSKIJA_JNI_DIRS="$JNI_DIR" \
+            -DOUT_DIR="$HOME/work/out"
+
+          cmake --build "$HOME/work/build" -j "$JOBS"
+
+          ls -la "$HOME/work/out/libskija.so"
+
+      # -------------------------------------------------------------------
+      - name: 打包 jar
+        run: |
+          set -euo pipefail
+          WORK="$HOME/work"
+          STAGE="$WORK/stage"
+          mkdir -p "$STAGE/org/jetbrains/skija/linux"
+          mkdir -p "$STAGE/META-INF/maven/org.jetbrains.skija/skija-linux"
+
+          JNI_DIR="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")/include"
+          javac -encoding UTF-8 --release 8 -d "$STAGE" \
+            "$WORK/src/org/jetbrains/skija/linux/LibraryFinder.java"
+
+          cp "$WORK/out/libskija.so" "$STAGE/org/jetbrains/skija/linux/libskija.so"
+          printf '0.93.6' > "$STAGE/org/jetbrains/skija/linux/skija.version"
+
+          cat > "$STAGE/META-INF/maven/org.jetbrains.skija/skija-linux/pom.properties" <<'EOF'
+          artifactId=skija-linux
+          groupId=org.jetbrains.skija
+          version=0.93.6
+          EOF
+
+          cat > "$STAGE/fabric.mod.json" <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "org_jetbrains_skija_skija-linux",
+            "version": "0.93.6",
+            "name": "skija-linux",
+            "custom": { "fabric-loom:generated": true }
+          }
+          EOF
+
+          ( cd "$STAGE" && jar --create --file "$WORK/skija-android-runtime.jar" . )
+          ls -la "$WORK/skija-android-runtime.jar"
+          jar --list --file "$WORK/skija-android-runtime.jar"
+
+      # -------------------------------------------------------------------
+      - name: 验证 .so
+        run: |
+          set -uo pipefail
+          SO="$HOME/work/out/libskija.so"
+          READELF=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
+          NM=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-nm | head -1)
+
+          echo "=== 架构 ==="
+          "$READELF" -h "$SO" | grep -E 'Class|Machine'
+
+          echo "=== 16KB 对齐 ==="
+          for a in $("$READELF" -l "$SO" | awk '/^  LOAD/{print $NF}'); do
+            hex=${a#0x}
+            if [ $(( 0x$hex % 16384 )) -ne 0 ]; then echo "  未对齐: $a"; fi
+          done
+          echo "  （无输出=全部对齐）"
+
+          echo "=== JNI 符号 ==="
+          SYMS=$("$NM" -D --defined-only "$SO" 2>/dev/null | awk '{print $NF}')
+          FAIL=0
+          for s in \
+            Java_org_jetbrains_skija_impl_Library__1nAfterLoad \
+            Java_org_jetbrains_skija_Canvas__1nDrawRect \
+            Java_org_jetbrains_skija_DirectContext__1nMakeGL \
+            Java_org_jetbrains_skija_Surface__1nMakeFromBackendRenderTarget \
+            Java_org_jetbrains_skija_BackendRenderTarget__1nMakeGL \
+            Java_org_jetbrains_skija_shaper_Shaper__1nShape
+          do
+            if printf '%s\n' "$SYMS" | grep -qx "$s"; then
+              echo "  OK   $s"
+            else
+              echo "  FAIL $s"; FAIL=1
+            fi
+          done
+
+          echo "=== 依赖 ==="
+          "$READELF" -d "$SO" | grep NEEDED
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "JNI 符号缺失，产物不可用"
+            exit 1
+          fi
+
+      # -------------------------------------------------------------------
+      - name: 可选：把 .so 打进 LeaderNextGen
+        if: ${{ github.event.inputs.mod_url != '' }}
+        env:
+          MOD_URL: ${{ github.event.inputs.mod_url }}
+        run: |
+          set -euo pipefail
+          WORK="$HOME/work"
+          curl -fL --retry 3 -o "$WORK/leader.jar" "$MOD_URL"
+          ls -la "$WORK/leader.jar"
+
+          mkdir -p "$WORK/mod"
+          unzip -q "$WORK/leader.jar" -d "$WORK/mod"
+
+          # 只删原生库，保留 skija-shared（纯 Java API）
+          for f in "$WORK/mod/META-INF/jars/"skija-*.jar; do
+            [ -f "$f" ] || continue
+            case "$(basename "$f")" in
+              skija-shared*) echo "keep $(basename "$f")" ;;
+              *)             echo "rm   $(basename "$f")"; rm -f "$f" ;;
+            esac
+          done
+
+          cp "$WORK/skija-android-runtime.jar" \
+             "$WORK/mod/META-INF/jars/skija-linux-0.93.6.jar"
+
+          python3 - "$WORK/mod/fabric.mod.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          d = json.load(open(p, encoding='utf-8'))
+          jars = d.get('jars') or []
+          def is_native(n):
+              b = n.replace('\\','/').rsplit('/',1)[-1]
+              return b.startswith('skija-') and not b.startswith('skija-shared')
+          kept = [j for j in jars if not is_native(j.get('file',''))]
+          kept = [j for j in kept if j.get('file') != 'META-INF/jars/skija-linux-0.93.6.jar']
+          kept.append({'file': 'META-INF/jars/skija-linux-0.93.6.jar'})
+          d['jars'] = kept
+          json.dump(d, open(p,'w',encoding='utf-8'), indent=2, ensure_ascii=False)
+          print('jars ->', [j['file'] for j in kept])
+          PY
+
+          ( cd "$WORK/mod" && zip -q -r -X "$WORK/LeaderNextGen-android.jar" . )
+          ls -la "$WORK/LeaderNextGen-android.jar"
+
+      # -------------------------------------------------------------------
+      - name: 收集产物到统一目录
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts" || true
+          for f in "$HOME/work/out/libskija.so" \
+                   "$HOME/work/skija-android-runtime.jar" \
+                   "$HOME/work/LeaderNextGen-android.jar"; do
+            [ -f "$f" ] && cp "$f" "$GITHUB_WORKSPACE/artifacts/" && echo "已收集 $(basename "$f")"
+          done
+          ls -la "$GITHUB_WORKSPACE/artifacts" || true
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: skija-android-arm64
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 结果
+        if: always()
+        run: |
+          {
+            echo "## 构建结果"
+            echo ""
+            if [ -f "$HOME/work/out/libskija.so" ]; then
+              echo "| 文件 | 大小 |"
+              echo "|---|---|"
+              ls -la "$HOME/work/out/libskija.so" | awk '{printf "| libskija.so | %.2f MB |\n", $5/1048576}'
+              [ -f "$HOME/work/skija-android-runtime.jar" ] && \
+                ls -la "$HOME/work/skija-android-runtime.jar" | awk '{printf "| skija-android-runtime.jar | %.2f MB |\n", $5/1048576}'
+              [ -f "$HOME/work/LeaderNextGen-android.jar" ] && \
+                ls -la "$HOME/work/LeaderNextGen-android.jar" | awk '{printf "| LeaderNextGen-android.jar | %.2f MB |\n", $5/1048576}'
+              echo ""
+              echo "下载：本页底部 **Artifacts** → \`skija-android-arm64\`"
+            else
+              echo "❌ 构建失败，没有产出 libskija.so"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
