@@ -8,13 +8,13 @@
 
 ## 成品
 
-**[Release v0.93.6-android-v3](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v3)**
+**[Release v0.93.6-android-v3](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v4)**
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/LeaderNextGen-android.jar) | 60.4 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
-| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
-| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
+| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/LeaderNextGen-android.jar) | 60.4 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
+| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
+| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
 
 ## 为什么需要它
 
@@ -51,8 +51,41 @@ android/build/cc_one.sh                        单文件编译
 android/build/link_android.sh                  链接成 libskija.so
 android/build/chunkdl.sh                       分块断点续传下载 NDK
 android/tests/LoadTest.java                    验证加载链路
+android/build/publish_github.sh                一键发布到 GitHub
+android/RELEASE_NOTES-v4.md                    v4 说明
 android/RELEASE_NOTES-v3.md                    v3 说明
 android/RELEASE_NOTES.md                       最早那版说明（存档）
+```
+
+## v4 修了什么
+
+装完 v3 还是同一个崩溃，而且日志里**一行 `[skija-gl]` 都没有** —— 说明不是 GL
+桥接的问题，是 v3 的原生库压根没被加载。
+
+原因在 `org.jetbrains.skija.impl.Library`：
+
+```java
+File file = new File(tempDir, fileName);
+if (!file.exists()) {          // ← 关键
+    ...Files.copy(is, file.toPath(), REPLACE_EXISTING);
+}
+```
+
+`tempDir` 是 `java.io.tmpdir/skija_<skija.version 内容>`。第一次跑 v1 时那份
+`libskija.so`（17,326,080 B）被解压进 `skija_0.93.6/`，之后换任何新 jar，只要
+版本号还是 `0.93.6`，目录还是同一个，`file.exists()` 为真 → 永远加载那一份旧的一代。
+
+v4 的 `LibraryFinder` 静态块在 `Library.load()` 之前：
+
+1. 比对 jar 内 `libskija.so` 的真实大小与缓存文件大小，**不一致就删掉**，逼它重新解压；
+2. 把 `skija.version` 改成 `0.93.6-android-v4`，缓存目录直接换新；
+3. 顺手删掉 tmpdir 下其它 `skija_*` 旧目录。
+
+全程 `try/catch(Throwable)`，静态块绝不抛（抛了 `Library.<clinit>` 整个失败）。
+另外加了 Java 侧日志，前缀 `[skija-gl-java]`，下次一眼就能看出加载的是哪一份：
+
+```
+[skija-gl-java] bundled libskija.so = 17345208 B, cache = .../skija_0.93.6-android-v4/libskija.so (absent)
 ```
 
 ## v3 修了什么
@@ -101,6 +134,18 @@ v3 的 jar **只带 Android 原生库**：原来那个 8.7 MB 的 `skija-windows
 （里面是 `skija.dll`）已经删掉了，所以这份 jar 在桌面上跑不起来。要一份桌面/安卓
 通吃的，用 `bash android/patch_mod.sh 原mod.jar 输出.jar`（不加 `--strip-windows`）
 自己打。
+
+## 发布
+
+```bash
+GH_TOKEN=github_pat_xxx bash android/build/publish_github.sh
+```
+
+脚本从 `skija.version` 推出 tag（`v<版本号>`），建/复用 Release，上传
+`libskija.so`、`skija-android-0.93.6.jar`、`LeaderNextGen-android.jar`、
+`SHA256SUMS.txt`，再把改过的源码同步进仓库。同名 asset 先删后传，可重复执行。
+
+> 约定：**每次产出新版本都自动发布到 GitHub**，不用再问。
 
 ## 关键坑：JNI_OnLoad 版本号
 
