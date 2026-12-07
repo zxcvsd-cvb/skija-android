@@ -8,13 +8,13 @@
 
 ## 成品
 
-**[Release v0.93.6-android-v4](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v4)**
+**[Release v0.93.6-android-v5](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v5)**
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/LeaderNextGen-android.jar) | 60.4 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
-| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
-| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v4/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
+| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v5/LeaderNextGen-android.jar) | 60.4 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
+| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v5/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
+| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v5/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
 
 ## 为什么需要它
 
@@ -45,6 +45,7 @@ android/LibraryFinder.java                     java.io.tmpdir 不可写时的兜
 android/java_src/org/jetbrains/skija/linux/    同一份 LibraryFinder，按类路径摆好
 android/extra/Resources.cc                     补齐 0.93.6 新增的 4 个 JNI 符号
 android/extra/DirectContext_android.cc         Android 上接管 makeGL 的 GL bridge（v3）
+android/0003-shaper-0936-abi.patch            0.93.0 native 补上 0.93.6 的 shaper JNI 签名（v5）
 android/0001-android-jni-version.patch         JNI_OnLoad 在 Android 上返回 1.6
 android/build/build_android.sh                 并行编译全部 platform/cc
 android/build/cc_one.sh                        单文件编译
@@ -52,10 +53,47 @@ android/build/link_android.sh                  链接成 libskija.so
 android/build/chunkdl.sh                       分块断点续传下载 NDK
 android/tests/LoadTest.java                    验证加载链路
 android/build/publish_github.sh                一键发布到 GitHub
+android/RELEASE_NOTES-v5.md                    v5 说明
 android/RELEASE_NOTES-v4.md                    v4 说明
 android/RELEASE_NOTES-v3.md                    v3 说明
 android/RELEASE_NOTES.md                       最早那版说明（存档）
 ```
+
+## v5 修了什么
+
+v4 已经能拿到 GL 上下文（日志里 `GrDirectContext::MakeGL -> 0x...`），但一画到
+**文字**就 SIGSEGV：
+
+```
+#  SIGSEGV (0xb) at pc=0x0000007ad8ab1dd8
+# Problematic frame: v  ~BufferBlob::jni_fast_GetIntField
+C  [libskija.so+0x9be1b4]  Java_org_jetbrains_skija_shaper_Shaper__1nShapeBlob+0x74
+j  org.jetbrains.skija.shaper.Shaper._nShapeBlob(JLjava/lang/String;JLorg/jetbrains/skija/shaper/ShapingOptions;FFF)J+0
+```
+
+根因是 **Java 侧 0.93.6、native 侧 0.93.0**，两边 JNI 签名对不上：
+
+| 方法 | 0.93.6（mod 里那份 jar 调的） | 0.93.0（编译时用的源码） |
+|---|---|---|
+| `_nShapeBlob` | `(J,String,J,ShapingOptions,F,F,F)` | `(J,String,J,FontFeature[],boolean,F,F,F)` |
+| `_nShapeLine` | `(J,String,J,ShapingOptions)` | `(J,String,J,FontFeature[],boolean)` |
+| `_nShape` | `(J,J,Iterator×4,ShapingOptions,F,RunHandler)` | `(J,J,Iterator×4,FontFeature[],F,RunHandler)` |
+| `FontMgrRunIterator._nMake` | `(J,J,ShapingOptions)` | `(J,J,J)` |
+
+0.93.0 的 native 把 `ShapingOptions` 对象当 `jobjectArray` 用，`GetObjectArrayElement`
+越界返回 NULL，接着 `GetIntField(NULL, ...)` 就段错误。
+
+0.93.6 的 native 源码 JetBrains 没公开（仓库 tag 最高 0.93.0，HumbleUI/skija 从
+0.96.0 才有），所以用 `javap` 反查 0.93.6 的 JNI 描述符，在 0.93.0 源码上补了一层
+ABI 兼容实现（`-DSKIJA_SHAPER_0936`，见 `android/0003-shaper-0936-abi.patch`）：
+
+- 读 `ShapingOptions` 的 `_fontMgr` / `_features` / `_leftToRight`
+- 四个 shaper native 全部改成 0.93.6 签名
+- 其余 774 个 native 逐个比对过参数类型，无签名冲突
+
+已知限制：`ShapingOptions._approximateSpaces` / `_approximatePunctuation` 在 skia m93
+里没有对应实现，目前忽略；0.93.6 新增的 `org.jetbrains.skija.Pixmap` 一组 native
+没有实现（mod 没用到 `Pixmap`，不影响）。
 
 ## v4 修了什么
 
