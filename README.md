@@ -7,13 +7,29 @@ Java 代码一行没改，走官方 Linux 通路。
 
 ## 直接下载
 
-**[Release v0.93.6-android](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android)**
+**[Release v0.93.6-android-v3](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v3)**
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android/LeaderNextGen-android.jar) | 69 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
-| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
-| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
+| [`LeaderNextGen-android.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/LeaderNextGen-android.jar) | 60.4 MB | **打好补丁的完整 mod**，直接替换原 mod 装进启动器 |
+| [`libskija.so`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/libskija.so) | 17.3 MB | 裸原生库，arm64-v8a / Android 21+ |
+| [`skija-android-0.93.6.jar`](https://github.com/zxcvsd-cvb/skija-android/releases/download/v0.93.6-android-v3/skija-android-0.93.6.jar) | 6.8 MB | 运行时 jar，内含 `LibraryFinder` + `libskija.so` + `skija.version` |
+
+## v3 修了什么
+
+旧的 `v0.93.6-android` 在手机上会崩：`Can't wrap nullptr` /
+`DirectContext.makeGL()` 返回 nullptr。原生库其实加载成功了，问题是预编译的
+`libskia.a` 走 EGL，`GrGLMakeNativeInterface()` 静态依赖**系统**
+`libEGL.so` / `libGLESv2.so`；而 FCL 的上下文在它自己的 `libMobileGL.so`
+（EGL）和 `libSimpleFPEWrapper.so`（GL 入口）里，系统 libEGL 在渲染线程上
+没有当前上下文，拿到的函数指针全是空。
+
+v3 用 `android/extra/DirectContext_android.cc` 接管 `DirectContext._nMakeGL`：
+按 `SFPEW_EGL` / `SDL_EGL_LIBRARY` / `POJAVEXEC_EGL` / `SDL_OPENGL_LIBRARY`
+找到 launcher 实际在用的库，用 `GrGLMakeAssembledInterface` 重建
+`GrGLInterface`。日志打到 tag `skija-gl` 和 stderr，出问题看得到卡在哪一步。
+
+**请用 v3 的 jar，旧的那份会崩。**
 
 ## 用法
 
@@ -36,6 +52,7 @@ android/RELEASE_NOTES.md                       Release 说明存档
 android/patch_mod.sh                           把 skija-linux 塞进 mod 并改写 fabric.mod.json
 android/LibraryFinder.java                     java.io.tmpdir 不可写时的兜底逻辑
 android/extra/Resources.cc                     补齐 0.93.6 新增的 4 个 JNI 符号
+android/extra/DirectContext_android.cc         Android 上接管 makeGL 的 GL bridge（v3）
 android/0001-android-jni-version.patch         JNI_OnLoad 在 Android 上返回 1.6
 android/build/build_android.sh                 并行编译全部 platform/cc
 android/build/cc_one.sh                        单文件编译
