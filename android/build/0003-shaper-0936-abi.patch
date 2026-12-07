@@ -1,0 +1,262 @@
+--- Shaper.cc.orig	2026-12-07 01:33:11.496173617 +0000
++++ skija-0.93.0/platform/cc/shaper/Shaper.cc	2026-12-07 01:34:37.040173623 +0000
+@@ -55,6 +55,7 @@
+     return reinterpret_cast<jlong>(SkShaper::Make(sk_ref_sp(fontMgr)).release());
+ }
+ 
++#ifndef SKIJA_SHAPER_0936
+ extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_Shaper__1nShapeBlob
+   (JNIEnv* env, jclass jclass, jlong ptr, jstring textObj, jlong fontPtr, jobjectArray featuresArr, jboolean leftToRight, jfloat width, jfloat offsetX, jfloat offsetY) {
+     SkShaper* instance = reinterpret_cast<SkShaper*>(static_cast<uintptr_t>(ptr));
+@@ -119,6 +120,8 @@
+     return reinterpret_cast<jlong>(line);
+ }
+ 
++#endif // SKIJA_SHAPER_0936
++
+ template <typename RunIteratorSubclass>
+ class SkijaRunIterator: public RunIteratorSubclass {
+ public:
+@@ -313,6 +316,174 @@
+     std::vector<jint> fClusters;
+ };
+ 
++#ifdef SKIJA_SHAPER_0936
++// --- 0.93.6 ABI ---
++// In 0.93.6 the shaping parameters (font features + bidi direction) travel in
++// org.jetbrains.skija.shaper.ShapingOptions instead of a FontFeature[] plus a
++// boolean.  The 0.93.0 native implementations below read the old layout, which
++// made them treat a ShapingOptions instance as a jobjectArray and read past its
++// end (SIGSEGV inside FontFeature::fromJavaArray).
++namespace {
++    struct ShapingOptionsFields {
++        jfieldID fontMgr  = nullptr;
++        jfieldID features = nullptr;
++        jfieldID leftToRight = nullptr;
++        bool ok = false;
++    };
++
++    ShapingOptionsFields& shapingOptionsFields(JNIEnv* env) {
++        static ShapingOptionsFields f;
++        static bool tried = false;
++        if (!tried) {
++            tried = true;
++            jclass local = env->FindClass("org/jetbrains/skija/shaper/ShapingOptions");
++            if (local != nullptr) {
++                jclass global = static_cast<jclass>(env->NewGlobalRef(local));
++                env->DeleteLocalRef(local);
++                f.fontMgr     = env->GetFieldID(global, "_fontMgr", "Lorg/jetbrains/skija/FontMgr;");
++                f.features    = env->GetFieldID(global, "_features", "[Lorg/jetbrains/skija/FontFeature;");
++                f.leftToRight = env->GetFieldID(global, "_leftToRight", "Z");
++                f.ok = f.fontMgr != nullptr && f.features != nullptr && f.leftToRight != nullptr;
++            }
++            if (!f.ok) env->ExceptionClear();
++        }
++        return f;
++    }
++
++    struct ShapingArgs {
++        std::vector<SkShaper::Feature> features;
++        bool leftToRight = true;
++    };
++
++    ShapingArgs readShapingOptions(JNIEnv* env, jobject optionsObj) {
++        ShapingArgs args;
++        ShapingOptionsFields& f = shapingOptionsFields(env);
++        if (optionsObj == nullptr || !f.ok) return args;
++        args.leftToRight = env->GetBooleanField(optionsObj, f.leftToRight) != JNI_FALSE;
++        jobjectArray arr = static_cast<jobjectArray>(env->GetObjectField(optionsObj, f.features));
++        args.features = skija::FontFeature::fromJavaArray(env, arr);
++        if (arr != nullptr) env->DeleteLocalRef(arr);
++        return args;
++    }
++
++    SkFontMgr* shapingFontMgr(JNIEnv* env, jobject optionsObj) {
++        ShapingOptionsFields& f = shapingOptionsFields(env);
++        if (optionsObj == nullptr || !f.ok) return nullptr;
++        jobject fmObj = env->GetObjectField(optionsObj, f.fontMgr);
++        if (fmObj == nullptr) return nullptr;
++        jlong p = env->GetLongField(fmObj, skija::impl::Native::_ptr);
++        env->DeleteLocalRef(fmObj);
++        return p == 0 ? nullptr : reinterpret_cast<SkFontMgr*>(static_cast<uintptr_t>(p));
++    }
++}
++
++extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_Shaper__1nShapeBlob
++  (JNIEnv* env, jclass clazz, jlong ptr, jstring textObj, jlong fontPtr, jobject optionsObj, jfloat width, jfloat offsetX, jfloat offsetY) {
++    SkShaper* instance = reinterpret_cast<SkShaper*>(static_cast<uintptr_t>(ptr));
++    if (instance == nullptr) return 0;
++    SkString text = skString(env, textObj);
++    std::shared_ptr<UBreakIterator> graphemeIter = skija::shaper::graphemeBreakIterator(text);
++    if (!graphemeIter) return 0;
++    SkFont* font = reinterpret_cast<SkFont*>(static_cast<uintptr_t>(fontPtr));
++    if (font == nullptr) return 0;
++    ShapingArgs args = readShapingOptions(env, optionsObj);
++
++    std::unique_ptr<SkShaper::FontRunIterator> fontRunIter(new FontRunIterator(text.c_str(), text.size(), *font, SkFontMgr::RefDefault(), graphemeIter));
++    if (!fontRunIter) return 0;
++
++    uint8_t defaultBiDiLevel = args.leftToRight ? UBIDI_DEFAULT_LTR : UBIDI_DEFAULT_RTL;
++    std::unique_ptr<SkShaper::BiDiRunIterator> bidiRunIter(SkShaper::MakeBiDiRunIterator(text.c_str(), text.size(), defaultBiDiLevel));
++    if (!bidiRunIter) return 0;
++
++    std::unique_ptr<SkShaper::ScriptRunIterator> scriptRunIter(SkShaper::MakeHbIcuScriptRunIterator(text.c_str(), text.size()));
++    if (!scriptRunIter) return 0;
++
++    std::unique_ptr<SkShaper::LanguageRunIterator> languageRunIter(SkShaper::MakeStdLanguageRunIterator(text.c_str(), text.size()));
++    if (!languageRunIter) return 0;
++
++    SkTextBlobBuilderRunHandler rh(text.c_str(), {offsetX, offsetY});
++    instance->shape(text.c_str(), text.size(), *fontRunIter, *bidiRunIter, *scriptRunIter, *languageRunIter, args.features.data(), args.features.size(), width, &rh);
++    SkTextBlob* blob = rh.makeBlob().release();
++    return reinterpret_cast<jlong>(blob);
++}
++
++extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_Shaper__1nShapeLine
++  (JNIEnv* env, jclass clazz, jlong ptr, jstring textObj, jlong fontPtr, jobject optionsObj) {
++    SkShaper* instance = reinterpret_cast<SkShaper*>(static_cast<uintptr_t>(ptr));
++    if (instance == nullptr) return 0;
++    SkString text = skString(env, textObj);
++    std::shared_ptr<UBreakIterator> graphemeIter = skija::shaper::graphemeBreakIterator(text);
++    if (!graphemeIter) return 0;
++    SkFont* font = reinterpret_cast<SkFont*>(static_cast<uintptr_t>(fontPtr));
++    if (font == nullptr) return 0;
++    ShapingArgs args = readShapingOptions(env, optionsObj);
++
++    std::unique_ptr<SkShaper::FontRunIterator> fontRunIter(new FontRunIterator(text.c_str(), text.size(), *font, SkFontMgr::RefDefault(), graphemeIter));
++    if (!fontRunIter) return 0;
++
++    uint8_t defaultBiDiLevel = args.leftToRight ? UBIDI_DEFAULT_LTR : UBIDI_DEFAULT_RTL;
++    std::unique_ptr<SkShaper::BiDiRunIterator> bidiRunIter(SkShaper::MakeBiDiRunIterator(text.c_str(), text.size(), defaultBiDiLevel));
++    if (!bidiRunIter) return 0;
++
++    std::unique_ptr<SkShaper::ScriptRunIterator> scriptRunIter(SkShaper::MakeHbIcuScriptRunIterator(text.c_str(), text.size()));
++    if (!scriptRunIter) return 0;
++
++    std::unique_ptr<SkShaper::LanguageRunIterator> languageRunIter(SkShaper::MakeStdLanguageRunIterator(text.c_str(), text.size()));
++    if (!languageRunIter) return 0;
++
++    TextLine* line;
++    if (text.size() == 0)
++        line = new TextLine(*font);
++    else {
++        TextLineRunHandler rh(text, graphemeIter);
++        instance->shape(text.c_str(), text.size(), *fontRunIter, *bidiRunIter, *scriptRunIter, *languageRunIter, args.features.data(), args.features.size(), std::numeric_limits<float>::infinity(), &rh);
++        line = rh.makeLine().release();
++    }
++    return reinterpret_cast<jlong>(line);
++}
++
++extern "C" JNIEXPORT void JNICALL Java_org_jetbrains_skija_shaper_Shaper__1nShape
++  (JNIEnv* env, jclass clazz, jlong ptr, jlong textPtr, jobject fontRunIterObj, jobject bidiRunIterObj, jobject scriptRunIterObj, jobject languageRunIterObj,
++   jobject optionsObj, jfloat width, jobject runHandlerObj)
++{
++    SkShaper* instance = reinterpret_cast<SkShaper*>(static_cast<uintptr_t>(ptr));
++    SkString* text = reinterpret_cast<SkString*>(static_cast<uintptr_t>(textPtr));
++    if (instance == nullptr || text == nullptr) return;
++    ShapingArgs args = readShapingOptions(env, optionsObj);
++
++    auto nativeFontRunIter = (SkShaper::FontRunIterator*) skija::impl::Native::fromJava(env, fontRunIterObj, skija::shaper::FontMgrRunIterator::cls);
++    std::unique_ptr<SkijaFontRunIterator> localFontRunIter;
++    if (nativeFontRunIter == nullptr)
++        localFontRunIter.reset(new SkijaFontRunIterator(env, fontRunIterObj, *text));
++
++    auto nativeBidiRunIter = (SkShaper::BiDiRunIterator*) skija::impl::Native::fromJava(env, bidiRunIterObj, skija::shaper::IcuBidiRunIterator::cls);
++    std::unique_ptr<SkijaBidiRunIterator> localBidiRunIter;
++    if (nativeBidiRunIter == nullptr)
++        localBidiRunIter.reset(new SkijaBidiRunIterator(env, bidiRunIterObj, *text));
++
++    auto nativeScriptRunIter = (SkShaper::ScriptRunIterator*) skija::impl::Native::fromJava(env, scriptRunIterObj, skija::shaper::HbIcuScriptRunIterator::cls);
++    std::unique_ptr<SkijaScriptRunIterator> localScriptRunIter;
++    if (nativeScriptRunIter == nullptr)
++        localScriptRunIter.reset(new SkijaScriptRunIterator(env, scriptRunIterObj, *text));
++
++    auto languageRunIter = SkijaLanguageRunIterator(env, languageRunIterObj, *text);
++
++    auto nativeRunHandler = (SkShaper::RunHandler*) skija::impl::Native::fromJava(env, runHandlerObj, skija::shaper::TextBlobBuilderRunHandler::cls);
++    std::unique_ptr<SkijaRunHandler> localRunHandler;
++    if (nativeRunHandler == nullptr)
++        localRunHandler.reset(new SkijaRunHandler(env, runHandlerObj, *text));
++
++    instance->shape(text->c_str(), text->size(),
++        nativeFontRunIter != nullptr ? *nativeFontRunIter : *localFontRunIter,
++        nativeBidiRunIter != nullptr ? *nativeBidiRunIter : *localBidiRunIter,
++        nativeScriptRunIter != nullptr ? *nativeScriptRunIter : *localScriptRunIter,
++        languageRunIter,
++        args.features.data(),
++        args.features.size(),
++        width,
++        nativeRunHandler != nullptr ? nativeRunHandler : localRunHandler.get());
++}
++#else // SKIJA_SHAPER_0936
+ extern "C" JNIEXPORT void JNICALL Java_org_jetbrains_skija_shaper_Shaper__1nShape
+   (JNIEnv* env, jclass jclass, jlong ptr, jlong textPtr, jobject fontRunIterObj, jobject bidiRunIterObj, jobject scriptRunIterObj, jobject languageRunIterObj,
+    jobjectArray featuresArr, jfloat width, jobject runHandlerObj)
+@@ -353,4 +524,5 @@
+         features.size(),
+         width,
+         nativeRunHandler != nullptr ? nativeRunHandler : localRunHandler.get());
+-}
+\ No newline at end of file
++}
++#endif // SKIJA_SHAPER_0936 (Shape)
+--- FontMgrRunIterator.cc.orig	2026-12-07 01:33:11.528173617 +0000
++++ skija-0.93.0/platform/cc/shaper/FontMgrRunIterator.cc	2026-12-07 01:33:24.452173618 +0000
+@@ -5,6 +5,48 @@
+ #include "SkFontMgr.h"
+ #include "SkShaper.h"
+ 
++#ifdef SKIJA_SHAPER_0936
++// 0.93.6 moved the font manager (and features / bidi direction) into
++// org.jetbrains.skija.shaper.ShapingOptions, so the third argument is now an
++// object instead of a raw jlong.
++static jobject shapingOptionsFontMgr(JNIEnv* env, jobject optionsObj) {
++    static jfieldID fid = nullptr;
++    static bool tried = false;
++    if (optionsObj == nullptr) return nullptr;
++    if (!tried) {
++        tried = true;
++        jclass local = env->FindClass("org/jetbrains/skija/shaper/ShapingOptions");
++        if (local != nullptr) {
++            jclass global = static_cast<jclass>(env->NewGlobalRef(local));
++            env->DeleteLocalRef(local);
++            fid = env->GetFieldID(global, "_fontMgr", "Lorg/jetbrains/skija/FontMgr;");
++        }
++        if (fid == nullptr) env->ExceptionClear();
++    }
++    return fid == nullptr ? nullptr : env->GetObjectField(optionsObj, fid);
++}
++
++extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_FontMgrRunIterator__1nMake
++  (JNIEnv* env, jclass clazz, jlong textPtr, jlong fontPtr, jobject optionsObj) {
++    SkString* text = reinterpret_cast<SkString*>(static_cast<uintptr_t>(textPtr));
++    SkFont* font = reinterpret_cast<SkFont*>(static_cast<uintptr_t>(fontPtr));
++    if (text == nullptr || font == nullptr) return 0;
++
++    sk_sp<SkFontMgr> fontMgr = SkFontMgr::RefDefault();
++    jobject fmObj = shapingOptionsFontMgr(env, optionsObj);
++    if (fmObj != nullptr) {
++        jlong p = env->GetLongField(fmObj, skija::impl::Native::_ptr);
++        if (p != 0) fontMgr = sk_ref_sp(reinterpret_cast<SkFontMgr*>(static_cast<uintptr_t>(p)));
++        env->DeleteLocalRef(fmObj);
++    }
++
++    std::shared_ptr<UBreakIterator> graphemeIter = skija::shaper::graphemeBreakIterator(*text);
++    if (!graphemeIter) return 0;
++
++    auto instance = new FontRunIterator(text->c_str(), text->size(), *font, fontMgr, graphemeIter);
++    return reinterpret_cast<jlong>(instance);
++}
++#else
+ extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_FontMgrRunIterator__1nMake
+   (JNIEnv* env, jclass jclass, jlong textPtr, jlong fontPtr, jlong fontMgrPtr) {
+     SkString* text = reinterpret_cast<SkString*>(static_cast<uintptr_t>(textPtr));
+@@ -17,6 +59,8 @@
+     auto instance = new FontRunIterator(text->c_str(), text->size(), *font, fontMgr, graphemeIter);
+     return reinterpret_cast<jlong>(instance);
+ }
++#endif // SKIJA_SHAPER_0936
++
+ 
+ extern "C" JNIEXPORT jlong JNICALL Java_org_jetbrains_skija_shaper_FontMgrRunIterator__1nGetCurrentFont
+   (JNIEnv* env, jclass jclass, jlong ptr) {
