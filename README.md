@@ -35,7 +35,10 @@ v3 用 `android/extra/DirectContext_android.cc` 接管 `DirectContext._nMakeGL`�
 
 最省事：把 `LeaderNextGen-android.jar` 丢进 mods 目录，删掉原来的 `LeaderNextGen-0.1 (2).jar`。
 
-保留了 `skija-windows`，所以桌面端照样能跑，同一份 jar 通用。
+v3 的 jar **只带 Android 原生库**：原来那个 8.7 MB 的 `skija-windows-0.93.6.jar`
+（里面是 `skija.dll`）已经删掉了，所以这份 jar 在桌面上跑不起来。
+要一份桌面/安卓通吃的，用 `bash android/patch_mod.sh 原mod.jar 输出.jar`（不加
+`--strip-windows`）自己打。
 
 想自己再打一遍补丁：
 
