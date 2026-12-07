@@ -8,7 +8,7 @@
 
 ## 成品
 
-**[Release v0.93.6-android-v3](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v4)**
+**[Release v0.93.6-android-v4](https://github.com/zxcvsd-cvb/skija-android/releases/tag/v0.93.6-android-v4)**
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
